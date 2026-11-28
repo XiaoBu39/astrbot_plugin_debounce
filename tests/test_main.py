@@ -2,6 +2,7 @@ import asyncio
 import importlib.util
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -37,6 +38,11 @@ def load_plugin():
     )
     event = modules["astrbot.api.event"]
     event.AstrMessageEvent = object
+
+    class StubCustomFilter:
+        def __init__(self, raise_error=True, **kwargs):
+            pass
+
     event.filter = types.SimpleNamespace(
         **{
             name: lambda *_a, **_k: lambda func: func
@@ -45,8 +51,10 @@ def load_plugin():
                 "on_waiting_llm_request",
                 "on_llm_request",
                 "on_llm_response",
+                "custom_filter",
             ]
-        }
+        },
+        CustomFilter=StubCustomFilter,
     )
     modules["astrbot.api.provider"].ProviderRequest = object
     modules["astrbot.api.provider"].LLMResponse = object
@@ -74,6 +82,28 @@ class Event:
 
     def is_private_chat(self):
         return True
+
+    def stop_event(self):
+        self.stopped = True
+
+
+class RecallEvent:
+    def __init__(self, recalled_id, notice_type="group_recall", session_id="test"):
+        self.message_str = ""
+        self.message_obj = types.SimpleNamespace(
+            session_id=session_id,
+            message_id="notice-uuid",
+            raw_message={
+                "post_type": "notice",
+                "notice_type": notice_type,
+                "message_id": recalled_id,
+                "group_id": session_id,
+            },
+        )
+        self.stopped = False
+
+    def is_private_chat(self):
+        return False
 
     def stop_event(self):
         self.stopped = True
@@ -255,6 +285,69 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin._monitor_session("test", 0)
         self.plugin._send_fake_event.assert_awaited_once()
         self.assertEqual(self.plugin._send_fake_event.call_args.args[1], "那")
+
+    async def test_recall_drops_buffered_message_and_cancels_monitor(self):
+        self.plugin.config["timeout_seconds"] = 10
+        self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
+        event, _ = await self.submit("那", "100")
+        self.assertTrue(event.stopped)
+        self.assertIn("test", self.plugin.monitor_tasks)
+
+        await self.plugin.on_recall_notice(RecallEvent("100"))
+
+        self.assertNotIn("test", self.plugin.buffers)
+        self.assertNotIn("test", self.plugin.waiting_sessions)
+        self.assertNotIn("test", self.plugin.monitor_tasks)
+
+        self.plugin._send_fake_event = AsyncMock(return_value=True)
+        await self.plugin._monitor_session("test", 0)
+        self.plugin._send_fake_event.assert_not_awaited()
+
+    async def test_recall_of_unbuffered_message_keeps_buffer(self):
+        self.plugin.config["timeout_seconds"] = 10
+        self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
+        await self.submit("那", "100")
+
+        await self.plugin.on_recall_notice(RecallEvent("999"))
+
+        self.assertIn("test", self.plugin.buffers)
+        self.assertIn("test", self.plugin.waiting_sessions)
+
+    async def test_recalled_message_is_stopped_if_replayed_late(self):
+        # 监控任务已触发、撤回通知才到达的竞态：重放事件必须被拦下
+        self.plugin.recalled_msg_ids["100"] = time.time() + 600
+        self.plugin.skip_debounce_msg_ids.add("100")
+        event = Event("那", "100")
+        request = types.SimpleNamespace(prompt="那", image_urls=[])
+
+        await self.plugin.on_llm_request(event, request)
+
+        self.assertTrue(event.stopped)
+        self.assertNotIn("test", self.plugin.pending_llm_sessions)
+        self.assertNotIn("100", self.plugin.skip_debounce_msg_ids)
+
+    async def test_recall_of_pending_message_discards_next_response(self):
+        self.plugin.classifier.client.evaluate = AsyncMock(
+            return_value={"complete": {"noul": 0.99}}
+        )
+        event, _ = await self.submit("你好", "100")
+        self.assertFalse(event.stopped)
+        self.assertIn("test", self.plugin.pending_llm_sessions)
+
+        await self.plugin.on_recall_notice(RecallEvent("100"))
+
+        self.assertIn("test", self.plugin.discard_next_response)
+        self.assertNotIn("test", self.plugin.buffers)
+
+    async def test_recall_filter_matches_only_recall_notices(self):
+        self.assertEqual(debounce._recall_target_message_id(RecallEvent("100")), "100")
+        self.assertEqual(
+            debounce._recall_target_message_id(
+                RecallEvent("100", notice_type="friend_recall")
+            ),
+            "100",
+        )
+        self.assertIsNone(debounce._recall_target_message_id(Event("hello", "1")))
 
     async def test_bad_probability_falls_back_to_submission(self):
         self.plugin.classifier.client.evaluate = AsyncMock(

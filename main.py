@@ -17,6 +17,46 @@ from astrbot.api import logger, AstrBotConfig
 
 from .jev_client import JevClient, image_components, image_source, number
 
+RECALL_NOTICE_TYPES = ("group_recall", "friend_recall")
+RECALLED_ID_TTL_SECONDS = 600
+
+
+def _raw_notice_value(raw, key: str):
+    if isinstance(raw, dict):
+        return raw.get(key)
+    getter = getattr(raw, "get", None)
+    if callable(getter):
+        try:
+            return getter(key)
+        except Exception:
+            return None
+    return getattr(raw, key, None)
+
+
+def _recall_target_message_id(event) -> Optional[str]:
+    """从撤回通知事件中取出被撤回的消息 ID，非撤回通知返回 None"""
+    try:
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        if not raw:
+            return None
+        if _raw_notice_value(raw, "post_type") not in (None, "notice"):
+            return None
+        if _raw_notice_value(raw, "notice_type") not in RECALL_NOTICE_TYPES:
+            return None
+        message_id = _raw_notice_value(raw, "message_id")
+        if message_id is None or message_id == "":
+            return None
+        return str(message_id)
+    except Exception:
+        return None
+
+
+class RecallNoticeFilter(filter.CustomFilter):
+    """只放行撤回通知，避免让普通消息误通过唤醒检查"""
+
+    def filter(self, event, cfg) -> bool:
+        return _recall_target_message_id(event) is not None
+
 
 @dataclass
 class MessageBuffer:
@@ -25,12 +65,17 @@ class MessageBuffer:
     messages: list = field(default_factory=list)
     images: list = field(default_factory=list)
     image_urls: list[str] = field(default_factory=list)
+    msg_ids: list[str] = field(default_factory=list)
     last_update: float = field(default_factory=time.time)
     event: Optional[AstrMessageEvent] = None  # 保存最后一个event用于超时发送
 
     def add(self, message: str, event: AstrMessageEvent = None, image_urls=None):
         if message:
             self.messages.append(message)
+        if event is not None:
+            message_id = getattr(event.message_obj, "message_id", None)
+            if message_id and str(message_id) not in self.msg_ids:
+                self.msg_ids.append(str(message_id))
         self.last_update = time.time()
         if event:
             self.event = event
@@ -53,6 +98,7 @@ class MessageBuffer:
         self.messages = []
         self.images = []
         self.image_urls = []
+        self.msg_ids = []
         self.last_update = time.time()
         self.event = None
 
@@ -169,6 +215,9 @@ class DebouncePlugin(Star):
 
         # 应该被取消的消息ID集合（在on_llm_request中直接取消）
         self.should_cancel_msg_ids: set = set()
+
+        # 已撤回的消息ID {msg_id: 过期时间}，防止超时重放已撤回的内容
+        self.recalled_msg_ids: Dict[str, float] = {}
 
         # 分类器（延迟加载）
         self.classifier = None
@@ -336,6 +385,45 @@ class DebouncePlugin(Star):
                 return prefix
         return ""
 
+    def _is_recalled(self, message_id: str) -> bool:
+        expires = self.recalled_msg_ids.get(message_id)
+        if not expires:
+            return False
+        if expires <= time.time():
+            self.recalled_msg_ids.pop(message_id, None)
+            return False
+        return True
+
+    def _drop_buffered_session(self, session_id: str):
+        """丢弃整个待发送缓冲，确保已撤回的内容不会再被合并或重放"""
+        task = self.monitor_tasks.pop(session_id, None)
+        if task and not task.done():
+            task.cancel()
+        buffer = self.buffers.pop(session_id, None)
+        if buffer:
+            buffer.clear()
+        self.waiting_sessions.discard(session_id)
+        self.waiting_msg_ids.pop(session_id, None)
+        # 若这条消息已经进入 LLM，丢弃其后续响应
+        if session_id in self.pending_llm_sessions:
+            self.discard_next_response.add(session_id)
+        logger.debug(f"[Debounce] 消息被撤回，丢弃缓冲: {session_id}")
+
+    @filter.custom_filter(RecallNoticeFilter)
+    async def on_recall_notice(self, event: AstrMessageEvent):
+        """撤回通知：清空对应缓冲并记录撤回状态，避免重放已撤回的内容"""
+        recalled_id = _recall_target_message_id(event)
+        if not recalled_id:
+            return
+
+        self.recalled_msg_ids[recalled_id] = time.time() + RECALLED_ID_TTL_SECONDS
+        self.should_cancel_msg_ids.discard(recalled_id)
+        self.skip_debounce_msg_ids.discard(recalled_id)
+
+        for session_id, buffer in list(self.buffers.items()):
+            if recalled_id in buffer.msg_ids:
+                self._drop_buffered_session(session_id)
+
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
         """即将调用 LLM 时的通知（在 session lock 之前）- 用于检测新消息到达"""
@@ -354,6 +442,10 @@ class DebouncePlugin(Star):
 
         session_id = event.message_obj.session_id
         msg_id = event.message_obj.message_id
+
+        # 已撤回的消息不再影响等待状态，交由 on_llm_request 统一停止
+        if self._is_recalled(msg_id):
+            return
 
         # 跳过伪造消息
         if msg_id in self.skip_debounce_msg_ids:
@@ -405,6 +497,15 @@ class DebouncePlugin(Star):
         message_text = event.message_str.strip()
         msg_id = event.message_obj.message_id
         timeout_seconds = self.config.get("timeout_seconds", 10)
+
+        # 已撤回的消息（包括超时重放）直接停止
+        if self._is_recalled(msg_id):
+            logger.debug(f"[Debounce] 消息已撤回，停止处理: {msg_id}")
+            self.waiting_msg_ids.pop(session_id, None)
+            self.should_cancel_msg_ids.discard(msg_id)
+            self.skip_debounce_msg_ids.discard(msg_id)
+            event.stop_event()
+            return
 
         # 清除等待记录（当前消息获得了锁）
         if self.waiting_msg_ids.get(session_id) == msg_id:
@@ -620,6 +721,11 @@ class DebouncePlugin(Star):
                 del self.buffers[session_id]
                 logger.debug(f"[防抖] 清理过期缓冲区: {session_id}")
 
+            now = time.time()
+            for msg_id, expires in list(self.recalled_msg_ids.items()):
+                if expires <= now:
+                    del self.recalled_msg_ids[msg_id]
+
     async def terminate(self):
         """插件卸载时的清理"""
         tasks = list(self.monitor_tasks.values())
@@ -642,6 +748,7 @@ class DebouncePlugin(Star):
         self.waiting_sessions.clear()
         self.waiting_msg_ids.clear()
         self.should_cancel_msg_ids.clear()
+        self.recalled_msg_ids.clear()
         self.classifier = None
         logger.debug("🛑 消息防抖插件已卸载")
 
