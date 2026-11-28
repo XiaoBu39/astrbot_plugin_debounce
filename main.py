@@ -305,6 +305,30 @@ class DebouncePlugin(Star):
             self.buffers[session_id] = MessageBuffer()
         return self.buffers[session_id]
 
+    def _replay_wake_prefix(self, event: AstrMessageEvent) -> str:
+        """找出 AstrBot 从这条消息里剥掉的唤醒前缀。
+
+        重放事件会重新经过 WakingCheckStage，而该阶段只看文本前缀 / At / 私聊，
+        不认 is_wake 标记。群聊里前缀已被剥掉，重放文本若不还原前缀会被直接
+        stop_event() 丢弃。message_obj.message_str 保留的是未剥离的原文。
+        """
+        original = (getattr(event.message_obj, "message_str", "") or "").strip()
+        current = (event.message_str or "").strip()
+        if not original or original == current or self.context is None:
+            return ""
+        try:
+            prefixes = self.context.get_config().get("wake_prefix", []) or []
+        except Exception:
+            return ""
+        for prefix in prefixes:
+            if (
+                prefix
+                and original.startswith(prefix)
+                and original[len(prefix) :].strip() == current
+            ):
+                return prefix
+        return ""
+
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
         """即将调用 LLM 时的通知（在 session lock 之前）- 用于检测新消息到达"""
@@ -685,7 +709,10 @@ class DebouncePlugin(Star):
                 new_message_components.extend(images)
 
             # 在开头添加合并后的文本
-            new_message_components.insert(0, Plain(message_text))
+            # 唤醒前缀必须还原：重放事件会再次经过 WakingCheckStage，
+            # 群聊里没有前缀（也没有 At 时）事件会被直接丢弃，LLM 不会收到请求
+            replay_text = f"{self._replay_wake_prefix(original_event)}{message_text}"
+            new_message_components.insert(0, Plain(replay_text))
 
             # 创建新消息对象
             new_message = await StarTools.create_message(
@@ -694,7 +721,7 @@ class DebouncePlugin(Star):
                 session_id=original_event.session_id,
                 sender=original_event.message_obj.sender,
                 message=new_message_components,
-                message_str=message_text,
+                message_str=replay_text,
                 group_id=original_event.get_group_id() or "",
                 message_id=original_event.message_obj.message_id,  # 伪造消息时保留真实ID
             )

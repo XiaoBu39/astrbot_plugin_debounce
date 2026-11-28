@@ -79,6 +79,62 @@ class Event:
         self.stopped = True
 
 
+class ReplayEvent:
+    """Event as seen after AstrBot has stripped the wake prefix."""
+
+    def __init__(self, current, original, message_id="1"):
+        self.message_str = current
+        self.session_id = "test"
+        self.message_obj = types.SimpleNamespace(
+            session_id="test",
+            message_id=message_id,
+            message_str=original,
+            message=[],
+            sender="user",
+            type=types.SimpleNamespace(value="group"),
+        )
+
+    def get_self_id(self):
+        return "bot"
+
+    def get_group_id(self):
+        return "group"
+
+    def get_platform_name(self):
+        return "aiocqhttp"
+
+
+def replay_stubs(captured):
+    class Plain:
+        def __init__(self, text):
+            self.text = text
+
+    class FakeStarTools:
+        @staticmethod
+        async def create_message(**kwargs):
+            captured["message"] = kwargs
+            return types.SimpleNamespace(message_id=kwargs["message_id"])
+
+        @staticmethod
+        async def create_event(**kwargs):
+            captured["event"] = kwargs
+
+    modules = {
+        name: types.ModuleType(name)
+        for name in [
+            "astrbot",
+            "astrbot.core",
+            "astrbot.core.star",
+            "astrbot.core.star.star_tools",
+            "astrbot.core.message",
+            "astrbot.core.message.components",
+        ]
+    }
+    modules["astrbot.core.star.star_tools"].StarTools = FakeStarTools
+    modules["astrbot.core.message.components"].Plain = Plain
+    return modules
+
+
 class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.plugin = debounce.DebouncePlugin(
@@ -263,6 +319,44 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.classifier.predict = AsyncMock()
         await self.submit("hello", "1")
         self.plugin.classifier.predict.assert_not_awaited()
+
+    async def replay(self, current, original, wake_prefix=("/",)):
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": list(wake_prefix)}
+        )
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        captured = {}
+        with patch.dict(sys.modules, replay_stubs(captured)):
+            self.assertTrue(
+                await plugin._send_fake_event(
+                    ReplayEvent(current, original), current
+                )
+            )
+        return captured
+
+    async def test_replay_restores_stripped_wake_prefix(self):
+        captured = await self.replay("如果明天 去爬山", "/如果明天 去爬山")
+        self.assertEqual(captured["message"]["message_str"], "/如果明天 去爬山")
+        self.assertEqual(captured["message"]["message"][0].text, "/如果明天 去爬山")
+        self.assertTrue(captured["event"]["is_wake"])
+
+    async def test_replay_keeps_message_without_wake_prefix(self):
+        captured = await self.replay("hello", "hello")
+        self.assertEqual(captured["message"]["message_str"], "hello")
+
+    async def test_replay_does_not_invent_prefix_for_unwoken_message(self):
+        captured = await self.replay("如果明天", "如果明天", wake_prefix=("/", "你好"))
+        self.assertEqual(captured["message"]["message_str"], "如果明天")
+
+    async def test_replay_ignores_prefix_when_text_does_not_match(self):
+        captured = await self.replay("不一样", "/原来", wake_prefix=("/",))
+        self.assertEqual(captured["message"]["message_str"], "不一样")
+
+    async def test_replay_restores_non_ascii_wake_prefix(self):
+        captured = await self.replay("在吗", "你好 在吗", wake_prefix=("/", "你好"))
+        self.assertEqual(captured["message"]["message_str"], "你好在吗")
 
     async def test_timeout_flushes_and_unload_cancels_monitors(self):
         self.plugin.config["timeout_seconds"] = 10
