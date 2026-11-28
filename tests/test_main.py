@@ -97,6 +97,9 @@ class ReplayEvent:
     def get_self_id(self):
         return "bot"
 
+    def get_platform_id(self):
+        return "default"
+
     def get_group_id(self):
         return "group"
 
@@ -104,7 +107,7 @@ class ReplayEvent:
         return "aiocqhttp"
 
 
-def replay_stubs(captured):
+def replay_stubs(captured, star_tools=None):
     class Plain:
         def __init__(self, text):
             self.text = text
@@ -130,7 +133,7 @@ def replay_stubs(captured):
             "astrbot.core.message.components",
         ]
     }
-    modules["astrbot.core.star.star_tools"].StarTools = FakeStarTools
+    modules["astrbot.core.star.star_tools"].StarTools = star_tools or FakeStarTools
     modules["astrbot.core.message.components"].Plain = Plain
     return modules
 
@@ -240,6 +243,19 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(old, return_exceptions=True)
         self.assertIs(self.plugin.monitor_tasks["test"], new)
 
+    async def test_stale_pending_run_still_replays_on_timeout(self):
+        # 上一次 LLM 运行被撤回/打断时 on_llm_response 可能被更高优先级的插件截断，
+        # pending_llm_sessions 会残留。此时新消息走合并分支，超时后仍必须重放。
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))
+        event, _ = await self.submit("那", "1")
+        self.assertTrue(event.stopped)
+        self.assertIn("test", self.plugin.waiting_sessions)
+        self.plugin._send_fake_event = AsyncMock(return_value=True)
+        await self.plugin._monitor_session("test", 0)
+        self.plugin._send_fake_event.assert_awaited_once()
+        self.assertEqual(self.plugin._send_fake_event.call_args.args[1], "那")
+
     async def test_bad_probability_falls_back_to_submission(self):
         self.plugin.classifier.client.evaluate = AsyncMock(
             return_value={"complete": {"noul": True}}
@@ -341,6 +357,35 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["message"]["message_str"], "/如果明天 去爬山")
         self.assertEqual(captured["message"]["message"][0].text, "/如果明天 去爬山")
         self.assertTrue(captured["event"]["is_wake"])
+        self.assertEqual(captured["event"]["platform"], "default")
+
+    async def test_replay_falls_back_to_platform_name(self):
+        calls = []
+
+        class NameOnlyStarTools:
+            @staticmethod
+            async def create_message(**kwargs):
+                return types.SimpleNamespace(message_id=kwargs["message_id"])
+
+            @staticmethod
+            async def create_event(**kwargs):
+                calls.append(kwargs["platform"])
+                if kwargs["platform"] != "aiocqhttp":
+                    raise ValueError(f"Platform not found: {kwargs['platform']}")
+
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": ["/"]}
+        )
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        with patch.dict(sys.modules, replay_stubs({}, NameOnlyStarTools)):
+            self.assertTrue(
+                await plugin._send_fake_event(
+                    ReplayEvent("/如果明天", "/如果明天"), "/如果明天"
+                )
+            )
+        self.assertEqual(calls, ["default", "aiocqhttp"])
 
     async def test_replay_keeps_message_without_wake_prefix(self):
         captured = await self.replay("hello", "hello")

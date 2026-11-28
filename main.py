@@ -305,6 +305,13 @@ class DebouncePlugin(Star):
             self.buffers[session_id] = MessageBuffer()
         return self.buffers[session_id]
 
+    def _start_monitor(self, session_id: str, timeout_seconds: int):
+        if timeout_seconds > 0 and session_id not in self.monitor_tasks:
+            self.monitor_tasks[session_id] = asyncio.create_task(
+                self._monitor_session(session_id, timeout_seconds)
+            )
+            logger.debug(f"[Debounce] 启动监控任务: {session_id}")
+
     def _replay_wake_prefix(self, event: AstrMessageEvent) -> str:
         """找出 AstrBot 从这条消息里剥掉的唤醒前缀。
 
@@ -397,6 +404,7 @@ class DebouncePlugin(Star):
         session_id = event.message_obj.session_id
         message_text = event.message_str.strip()
         msg_id = event.message_obj.message_id
+        timeout_seconds = self.config.get("timeout_seconds", 10)
 
         # 清除等待记录（当前消息获得了锁）
         if self.waiting_msg_ids.get(session_id) == msg_id:
@@ -417,6 +425,7 @@ class DebouncePlugin(Star):
                 f"[Debounce] 消息已加入buffer但被取消（等待合并）: {session_id}, msg_id: {msg_id}"
             )
             event.stop_event()
+            self._start_monitor(session_id, timeout_seconds)
             return
 
         # 检查模型是否加载成功，如果未加载则尝试加载
@@ -443,7 +452,6 @@ class DebouncePlugin(Star):
 
         buffer = self._get_buffer(session_id)
         threshold = self.config.get("send_threshold", 0.8)
-        timeout_seconds = self.config.get("timeout_seconds", 10)
 
         # 关键修复：如果该会话正在等待中 OR 有LLM正在处理，将新消息添加到buffer
         # 这样可以确保连续多条消息都能正确合并
@@ -525,14 +533,12 @@ class DebouncePlugin(Star):
             else:
                 # 还是不完整，阻止当前消息
                 event.stop_event()
+                # 只因为 pending_llm_sessions 走到这里时，waiting_sessions 里并没有这个会话，
+                # 不补标记的话监控任务会被首个守卫直接丢弃，消息永远发不出去
+                self.waiting_sessions.add(session_id)
 
                 # 重新启动监控任务（因为之前的任务在 on_waiting_llm_request 中被取消了）
-                if timeout_seconds > 0 and session_id not in self.monitor_tasks:
-                    task = asyncio.create_task(
-                        self._monitor_session(session_id, timeout_seconds)
-                    )
-                    self.monitor_tasks[session_id] = task
-                    logger.debug(f"[Debounce] 重新启动监控任务: {session_id}")
+                self._start_monitor(session_id, timeout_seconds)
                 return
 
         # 首次收到消息，添加到buffer
@@ -562,11 +568,7 @@ class DebouncePlugin(Star):
             self.waiting_sessions.add(session_id)
 
             # 启动后台监控任务（如果还没有）
-            if timeout_seconds > 0 and session_id not in self.monitor_tasks:
-                task = asyncio.create_task(
-                    self._monitor_session(session_id, timeout_seconds)
-                )
-                self.monitor_tasks[session_id] = task
+            self._start_monitor(session_id, timeout_seconds)
             return
 
     @filter.on_llm_response()
@@ -731,11 +733,19 @@ class DebouncePlugin(Star):
             replay_id = new_message.message_id
 
             # 伪造事件并提交
-            await StarTools.create_event(
-                abm=new_message,
-                platform=original_event.get_platform_name(),
-                is_wake=True,
-            )
+            # 优先按平台 ID 绑定，避免同名类型的多个实例时重放落到别的（甚至已停用的）适配器上
+            try:
+                await StarTools.create_event(
+                    abm=new_message,
+                    platform=original_event.get_platform_id(),
+                    is_wake=True,
+                )
+            except ValueError:
+                await StarTools.create_event(
+                    abm=new_message,
+                    platform=original_event.get_platform_name(),
+                    is_wake=True,
+                )
 
             logger.debug(f"[Debounce] 已伪造事件发送: {message_text[:50]}")
             return True
