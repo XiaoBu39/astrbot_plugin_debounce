@@ -496,6 +496,59 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         captured = await self.replay("在吗", "你好 在吗", wake_prefix=("/", "你好"))
         self.assertEqual(captured["message"]["message_str"], "你好在吗")
 
+    def test_buffered_wake_prefix_uses_any_event_not_only_the_last(self):
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": ["/"]}
+        )
+        plugin = debounce.DebouncePlugin(context, {})
+        buffer = debounce.MessageBuffer()
+        buffer.add("如果明天", ReplayEvent("如果明天", "/如果明天", "1"))
+        buffer.add("去爬山", ReplayEvent("去爬山", "去爬山", "2"))
+        self.assertEqual(plugin._buffered_wake_prefix(buffer), "/")
+        self.assertEqual(buffer.event.message_obj.message_id, "2")
+        buffer.clear()
+        self.assertEqual(buffer.events, [])
+        self.assertEqual(plugin._buffered_wake_prefix(buffer), "")
+
+    async def test_replay_accepts_prefix_from_buffer(self):
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": ["/"]}
+        )
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        captured = {}
+        with patch.dict(sys.modules, replay_stubs(captured)):
+            self.assertTrue(
+                await plugin._send_fake_event(
+                    ReplayEvent("去爬山", "去爬山", "2"),
+                    "如果明天 去爬山",
+                    wake_prefix="/",
+                )
+            )
+        self.assertEqual(captured["message"]["message_str"], "/如果明天 去爬山")
+
+    async def test_timeout_replay_passes_buffered_wake_prefix(self):
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": ["/"]}
+        )
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        plugin.waiting_sessions.add("test")
+        buffer = plugin._get_buffer("test")
+        buffer.add("如果明天", ReplayEvent("如果明天", "/如果明天", "1"))
+        buffer.add("去爬山", ReplayEvent("去爬山", "去爬山", "2"))
+        plugin._send_fake_event = AsyncMock(return_value=True)
+
+        await plugin._monitor_session("test", 0)
+
+        args, kwargs = plugin._send_fake_event.call_args
+        self.assertEqual(args[1], "如果明天 去爬山")
+        self.assertEqual(kwargs["wake_prefix"], "/")
+        self.assertEqual(kwargs["images"], [])
+        self.assertNotIn("test", plugin.waiting_sessions)
+
     async def test_timeout_flushes_and_unload_cancels_monitors(self):
         self.plugin.config["timeout_seconds"] = 10
         self.plugin.classifier.predict = AsyncMock(return_value=(0.1, 0.1))

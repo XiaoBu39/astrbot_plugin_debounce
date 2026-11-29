@@ -68,6 +68,7 @@ class MessageBuffer:
     msg_ids: list[str] = field(default_factory=list)
     last_update: float = field(default_factory=time.time)
     event: Optional[AstrMessageEvent] = None  # 保存最后一个event用于超时发送
+    events: list = field(default_factory=list)  # 所有缓冲事件，用于还原唤醒前缀
 
     def add(self, message: str, event: AstrMessageEvent = None, image_urls=None):
         if message:
@@ -79,6 +80,7 @@ class MessageBuffer:
         self.last_update = time.time()
         if event:
             self.event = event
+            self.events.append(event)
             known = {image_source(image) for image in self.images}
             for image in image_components(event):
                 if image_source(image) not in known:
@@ -99,6 +101,7 @@ class MessageBuffer:
         self.images = []
         self.image_urls = []
         self.msg_ids = []
+        self.events = []
         self.last_update = time.time()
         self.event = None
 
@@ -382,6 +385,18 @@ class DebouncePlugin(Star):
                 and original.startswith(prefix)
                 and original[len(prefix) :].strip() == current
             ):
+                return prefix
+        return ""
+
+    def _buffered_wake_prefix(self, buffer: MessageBuffer) -> str:
+        """从缓冲的任意一条事件里找出被剥掉的唤醒前缀。
+
+        合并消息时最后一条（buffer.event）可能是不带前缀的普通消息，
+        只从它还原会丢前缀并重放事件被 WakingCheckStage 丢弃。
+        """
+        for event in buffer.events:
+            prefix = self._replay_wake_prefix(event)
+            if prefix:
                 return prefix
         return ""
 
@@ -777,7 +792,10 @@ class DebouncePlugin(Star):
             logger.debug(f"[Debounce] 等待超时，伪造事件发送: {session_id}")
 
             # Keep text and images until the replay event has been submitted.
-            if await self._send_fake_event(saved_event, full_text, images=saved_images):
+            wake_prefix = self._buffered_wake_prefix(buffer)
+            if await self._send_fake_event(
+                saved_event, full_text, images=saved_images, wake_prefix=wake_prefix
+            ):
                 self.waiting_sessions.discard(session_id)
                 buffer.clear()
 
@@ -795,7 +813,12 @@ class DebouncePlugin(Star):
                 self.monitor_tasks.pop(session_id, None)
 
     async def _send_fake_event(
-        self, original_event: AstrMessageEvent, message_text: str, *, images=None
+        self,
+        original_event: AstrMessageEvent,
+        message_text: str,
+        *,
+        images=None,
+        wake_prefix: str | None = None,
     ):
         """伪造一个消息事件并发送到EventBus"""
         replay_id = None
@@ -820,7 +843,9 @@ class DebouncePlugin(Star):
             # 在开头添加合并后的文本
             # 唤醒前缀必须还原：重放事件会再次经过 WakingCheckStage，
             # 群聊里没有前缀（也没有 At 时）事件会被直接丢弃，LLM 不会收到请求
-            replay_text = f"{self._replay_wake_prefix(original_event)}{message_text}"
+            if wake_prefix is None:
+                wake_prefix = self._replay_wake_prefix(original_event)
+            replay_text = f"{wake_prefix}{message_text}"
             new_message_components.insert(0, Plain(replay_text))
 
             # 创建新消息对象
