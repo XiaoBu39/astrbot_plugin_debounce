@@ -439,12 +439,29 @@ class DebouncePlugin(Star):
             if recalled_id in buffer.msg_ids:
                 self._drop_buffered_session(session_id)
 
+    SKIP_PLATFORM_NAMES = frozenset({"webchat"})
+
+    def _should_skip_event(self, event: AstrMessageEvent) -> bool:
+        try:
+            platform_id = event.get_platform_id()
+            platform_name = event.get_platform_name()
+        except Exception:
+            return False
+        return (
+            str(platform_id or "").lower() in self.SKIP_PLATFORM_NAMES
+            or str(platform_name or "").lower() in self.SKIP_PLATFORM_NAMES
+        )
+
     @filter.on_waiting_llm_request(priority=100)
     async def on_waiting_llm_request(self, event: AstrMessageEvent):
         """即将调用 LLM 时的通知（在 session lock 之前）- 用于检测新消息到达"""
 
         # 检查是否启用
         if not self.config.get("enabled", True):
+            return
+
+        # webchat 的响应队列绑定原始 message_id，超时重放无法把输出送回 webui
+        if self._should_skip_event(event):
             return
 
         # 检查使用场景
@@ -498,6 +515,10 @@ class DebouncePlugin(Star):
 
         # 检查是否启用
         if not self.config.get("enabled", True):
+            return
+
+        # webchat 的响应队列绑定原始 message_id，超时重放无法把输出送回 webui
+        if self._should_skip_event(event):
             return
 
         # 检查使用场景
@@ -690,6 +711,9 @@ class DebouncePlugin(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, resp: LLMResponse):
         """LLM 响应后的钩子 - 用于丢弃过时的响应"""
+        if self._should_skip_event(event):
+            return
+
         # 检查使用场景
         usage_scope = self.config.get("usage_scope", "both")
         is_private = event.is_private_chat()

@@ -73,15 +73,29 @@ debounce = load_plugin()
 
 
 class Event:
-    def __init__(self, text, message_id="1"):
+    def __init__(
+        self,
+        text,
+        message_id="1",
+        platform_id="aiocqhttp",
+        platform_name="aiocqhttp",
+    ):
         self.message_str = text
         self.message_obj = types.SimpleNamespace(
             session_id="test", message_id=message_id
         )
+        self.platform_id = platform_id
+        self.platform_name = platform_name
         self.stopped = False
 
     def is_private_chat(self):
         return True
+
+    def get_platform_id(self):
+        return self.platform_id
+
+    def get_platform_name(self):
+        return self.platform_name
 
     def stop_event(self):
         self.stopped = True
@@ -422,6 +436,23 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.plugin.buffers["test"].images, [picture])
         self.assertEqual(self.plugin.buffers["test"].get_full_text(), "看这张图")
         self.assertIn("test", self.plugin.waiting_sessions)
+
+    async def test_webchat_skips_debounce(self):
+        event = Event(
+            "看看今日B站热搜", platform_id="webchat", platform_name="webchat"
+        )
+        request = types.SimpleNamespace(prompt=event.message_str, image_urls=[])
+        await self.plugin.on_waiting_llm_request(event)
+        await self.plugin.on_llm_request(event, request)
+        response = types.SimpleNamespace(completion_text="热搜列表")
+        await self.plugin.on_llm_response(event, response)
+
+        self.assertFalse(event.stopped)
+        self.assertEqual(request.prompt, "看看今日B站热搜")
+        self.assertEqual(response.completion_text, "热搜列表")
+        self.assertFalse(self.plugin.buffers)
+        self.assertFalse(self.plugin.waiting_msg_ids)
+        self.assertFalse(self.plugin.pending_llm_sessions)
 
     async def test_disabled_plugin_does_not_call_jev(self):
         self.plugin.config["enabled"] = False
