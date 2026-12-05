@@ -153,8 +153,18 @@ class ReplayEvent:
 
 def replay_stubs(captured, star_tools=None):
     class Plain:
+        type = "Plain"
+
         def __init__(self, text):
             self.text = text
+
+    class Reply:
+        type = "Reply"
+
+        def __init__(self, sender_nickname="", sender_id="", chain=None):
+            self.sender_nickname = sender_nickname
+            self.sender_id = sender_id
+            self.chain = chain or []
 
     class FakeStarTools:
         @staticmethod
@@ -179,6 +189,7 @@ def replay_stubs(captured, star_tools=None):
     }
     modules["astrbot.core.star.star_tools"].StarTools = star_tools or FakeStarTools
     modules["astrbot.core.message.components"].Plain = Plain
+    modules["astrbot.core.message.components"].Reply = Reply
     return modules
 
 
@@ -511,6 +522,37 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(calls, ["default", "aiocqhttp"])
 
+    async def test_replay_sets_llm_wake_flag(self):
+        created = {}
+
+        class FakeAdapter:
+            def meta(self):
+                return types.SimpleNamespace(id="default", name="aiocqhttp")
+
+            def create_event(self, abm):
+                return types.SimpleNamespace(
+                    is_wake=False, is_at_or_wake_command=False
+                )
+
+            def commit_event(self, event):
+                created["event"] = event
+
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": ["/"]},
+            platform_manager=types.SimpleNamespace(get_insts=lambda: [FakeAdapter()]),
+        )
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        with patch.dict(sys.modules, replay_stubs({})):
+            self.assertTrue(
+                await plugin._send_fake_event(
+                    ReplayEvent("如果明天", "/如果明天"), "如果明天"
+                )
+            )
+        self.assertTrue(created["event"].is_wake)
+        self.assertTrue(created["event"].is_at_or_wake_command)
+
     async def test_replay_keeps_message_without_wake_prefix(self):
         captured = await self.replay("hello", "hello")
         self.assertEqual(captured["message"]["message_str"], "hello")
@@ -542,9 +584,7 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plugin._buffered_wake_prefix(buffer), "")
 
     async def test_replay_accepts_prefix_from_buffer(self):
-        context = types.SimpleNamespace(
-            get_config=lambda: {"wake_prefix": ["/"]}
-        )
+        context = types.SimpleNamespace(get_config=lambda: {"wake_prefix": ["/"]})
         plugin = debounce.DebouncePlugin(
             context, {"classifier_backend": "jev", "timeout_seconds": 0}
         )
@@ -558,6 +598,52 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
                 )
             )
         self.assertEqual(captured["message"]["message_str"], "/如果明天 去爬山")
+
+    async def test_replay_drops_textualized_reply(self):
+        context = types.SimpleNamespace(get_config=lambda: {"wake_prefix": ["/"]})
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        captured = {}
+        with patch.dict(sys.modules, replay_stubs(captured)):
+            reply = sys.modules["astrbot.core.message.components"].Reply(
+                sender_nickname="PrintlnFu4", sender_id="123"
+            )
+            event = ReplayEvent("文本", "/文本")
+            event.message_obj.message = [reply]
+            self.assertTrue(
+                await plugin._send_fake_event(
+                    event,
+                    "[引用消息(PrintlnFu4: 谁发明的write default)] 文本",
+                    wake_prefix="/",
+                )
+            )
+        chain = captured["message"]["message"]
+        self.assertEqual(len(chain), 1)
+        self.assertTrue(chain[0].text.startswith("/[引用消息"))
+
+    async def test_replay_keeps_reply_to_bot_when_textualized(self):
+        context = types.SimpleNamespace(get_config=lambda: {"wake_prefix": ["/"]})
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        captured = {}
+        with patch.dict(sys.modules, replay_stubs(captured)):
+            reply = sys.modules["astrbot.core.message.components"].Reply(
+                sender_nickname="bot", sender_id="bot"
+            )
+            event = ReplayEvent("文本", "/文本")
+            event.message_obj.message = [reply]
+            self.assertTrue(
+                await plugin._send_fake_event(
+                    event,
+                    "[引用消息(bot: 你好)] 文本",
+                    wake_prefix="/",
+                )
+            )
+        chain = captured["message"]["message"]
+        self.assertEqual(len(chain), 2)
+        self.assertIs(chain[1], reply)
 
     async def test_timeout_replay_passes_buffered_wake_prefix(self):
         context = types.SimpleNamespace(

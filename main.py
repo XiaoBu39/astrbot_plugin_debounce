@@ -836,6 +836,60 @@ class DebouncePlugin(Star):
             if self.monitor_tasks.get(session_id) is asyncio.current_task():
                 self.monitor_tasks.pop(session_id, None)
 
+    @staticmethod
+    def _reply_is_textualized(component, replay_text: str, self_id: str) -> bool:
+        """引用内容已随缓存文本进入 prompt 时，避免 Reply 组件再注入一份。"""
+        # 回复 bot 的 Reply 是唤醒凭据之一，丢掉会让重放事件被唤醒检查拦下。
+        try:
+            if str(getattr(component, "sender_id", "") or "") == str(self_id):
+                return False
+        except Exception:
+            return False
+        chain = getattr(component, "chain", None) or []
+        for part in chain:
+            if getattr(part, "type", None) in {"Image", "Record", "Video", "File"}:
+                return False
+        sender = str(getattr(component, "sender_nickname", "") or "").strip()
+        if not sender:
+            return False
+        return sender in replay_text and "[引用消息" in replay_text
+
+    async def _commit_replay_event(self, new_message, platform_id, platform_name) -> bool:
+        """提交重放事件，并标记它可以直接进入 LLM 阶段。"""
+        get_insts = getattr(
+            getattr(self.context, "platform_manager", None), "get_insts", None
+        )
+        adapters = get_insts() if callable(get_insts) else []
+        adapter = next((p for p in adapters if str(p.meta().id) == str(platform_id)), None)
+        if adapter is None:
+            adapter = next(
+                (
+                    p
+                    for p in adapters
+                    if str(p.meta().name) in {str(platform_id), str(platform_name)}
+                ),
+                None,
+            )
+        if adapter is not None:
+            event = adapter.create_event(new_message)
+            event.is_wake = True
+            # 4.30 起 LLM 阶段只检查 is_at_or_wake_command；create_event(is_wake=True) 不设置它
+            event.is_at_or_wake_command = True
+            adapter.commit_event(event)
+            return True
+
+        from astrbot.core.star.star_tools import StarTools
+
+        for platform in (platform_id, platform_name):
+            try:
+                await StarTools.create_event(
+                    abm=new_message, platform=platform, is_wake=True
+                )
+                return True
+            except ValueError:
+                continue
+        return False
+
     async def _send_fake_event(
         self,
         original_event: AstrMessageEvent,
@@ -855,21 +909,30 @@ class DebouncePlugin(Star):
             original_message = original_event.message_obj.message
             new_message_components = []
 
+            if wake_prefix is None:
+                wake_prefix = self._replay_wake_prefix(original_event)
+            replay_text = f"{wake_prefix}{message_text}"
+
             # 遍历原始消息组件,保留非Plain类型的组件(如图片、表情等)
             for component in original_message:
-                if not isinstance(component, Plain) and not (
-                    images is not None and getattr(component, "type", None) == "Image"
+                if isinstance(component, Plain):
+                    continue
+                if images is not None and getattr(component, "type", None) == "Image":
+                    continue
+                if (
+                    getattr(component, "type", None) == "Reply"
+                    and self._reply_is_textualized(
+                        component, replay_text, original_event.get_self_id()
+                    )
                 ):
-                    new_message_components.append(component)
+                    continue
+                new_message_components.append(component)
             if images is not None:
                 new_message_components.extend(images)
 
             # 在开头添加合并后的文本
             # 唤醒前缀必须还原：重放事件会再次经过 WakingCheckStage，
             # 群聊里没有前缀（也没有 At 时）事件会被直接丢弃，LLM 不会收到请求
-            if wake_prefix is None:
-                wake_prefix = self._replay_wake_prefix(original_event)
-            replay_text = f"{wake_prefix}{message_text}"
             new_message_components.insert(0, Plain(replay_text))
 
             # 创建新消息对象
@@ -888,20 +951,12 @@ class DebouncePlugin(Star):
             self.skip_debounce_msg_ids.add(new_message.message_id)
             replay_id = new_message.message_id
 
-            # 伪造事件并提交
-            # 优先按平台 ID 绑定，避免同名类型的多个实例时重放落到别的（甚至已停用的）适配器上
-            try:
-                await StarTools.create_event(
-                    abm=new_message,
-                    platform=original_event.get_platform_id(),
-                    is_wake=True,
-                )
-            except ValueError:
-                await StarTools.create_event(
-                    abm=new_message,
-                    platform=original_event.get_platform_name(),
-                    is_wake=True,
-                )
+            platform_id = original_event.get_platform_id()
+            platform_name = original_event.get_platform_name()
+            if not await self._commit_replay_event(
+                new_message, platform_id, platform_name
+            ):
+                raise ValueError("Platform not found")
 
             logger.debug(f"[Debounce] 已伪造事件发送: {message_text[:50]}")
             return True
