@@ -19,6 +19,11 @@ from .jev_client import JevClient, image_components, image_source, number
 
 RECALL_NOTICE_TYPES = ("group_recall", "friend_recall")
 RECALLED_ID_TTL_SECONDS = 600
+HEARTFLOW_EXTRA_KEYS = (
+    "heartflow_triggered",
+    "heartflow_judge_result",
+    "heartflow_trigger_time",
+)
 
 
 def _raw_notice_value(raw, key: str):
@@ -399,6 +404,20 @@ class DebouncePlugin(Star):
             if prefix:
                 return prefix
         return ""
+
+    @staticmethod
+    def _heartflow_extras(events) -> dict:
+        """从触发过心流的缓冲事件里提取标记，供重放事件继承。"""
+        for event in events:
+            get_extra = getattr(event, "get_extra", None)
+            if not callable(get_extra) or not get_extra("heartflow_triggered"):
+                continue
+            return {
+                key: get_extra(key)
+                for key in HEARTFLOW_EXTRA_KEYS
+                if get_extra(key) is not None
+            }
+        return {}
 
     def _is_recalled(self, message_id: str) -> bool:
         expires = self.recalled_msg_ids.get(message_id)
@@ -819,8 +838,13 @@ class DebouncePlugin(Star):
 
             # Keep text and images until the replay event has been submitted.
             wake_prefix = self._buffered_wake_prefix(buffer)
+            heartflow_extras = self._heartflow_extras(buffer.events)
             if await self._send_fake_event(
-                saved_event, full_text, images=saved_images, wake_prefix=wake_prefix
+                saved_event,
+                full_text,
+                images=saved_images,
+                wake_prefix=wake_prefix,
+                heartflow_extras=heartflow_extras,
             ):
                 self.waiting_sessions.discard(session_id)
                 buffer.clear()
@@ -856,7 +880,9 @@ class DebouncePlugin(Star):
             return False
         return sender in replay_text and "[引用消息" in replay_text
 
-    async def _commit_replay_event(self, new_message, platform_id, platform_name) -> bool:
+    async def _commit_replay_event(
+        self, new_message, platform_id, platform_name, extras=None
+    ) -> bool:
         """提交重放事件，并标记它可以直接进入 LLM 阶段。"""
         get_insts = getattr(
             getattr(self.context, "platform_manager", None), "get_insts", None
@@ -877,6 +903,10 @@ class DebouncePlugin(Star):
             event.is_wake = True
             # 4.30 起 LLM 阶段只检查 is_at_or_wake_command；create_event(is_wake=True) 不设置它
             event.is_at_or_wake_command = True
+            set_extra = getattr(event, "set_extra", None)
+            if callable(set_extra):
+                for key, value in (extras or {}).items():
+                    set_extra(key, value)
             adapter.commit_event(event)
             return True
 
@@ -899,6 +929,7 @@ class DebouncePlugin(Star):
         *,
         images=None,
         wake_prefix: str | None = None,
+        heartflow_extras: dict | None = None,
     ):
         """伪造一个消息事件并发送到EventBus"""
         replay_id = None
@@ -955,8 +986,19 @@ class DebouncePlugin(Star):
 
             platform_id = original_event.get_platform_id()
             platform_name = original_event.get_platform_name()
+            if heartflow_extras is None:
+                get_extra = getattr(original_event, "get_extra", None)
+                heartflow_extras = (
+                    {
+                        key: get_extra(key)
+                        for key in HEARTFLOW_EXTRA_KEYS
+                        if callable(get_extra) and get_extra(key) is not None
+                    }
+                    if callable(get_extra)
+                    else {}
+                )
             if not await self._commit_replay_event(
-                new_message, platform_id, platform_name
+                new_message, platform_id, platform_name, heartflow_extras
             ):
                 raise ValueError("Platform not found")
 

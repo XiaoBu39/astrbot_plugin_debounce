@@ -126,9 +126,10 @@ class RecallEvent:
 class ReplayEvent:
     """Event as seen after AstrBot has stripped the wake prefix."""
 
-    def __init__(self, current, original, message_id="1"):
+    def __init__(self, current, original, message_id="1", extras=None):
         self.message_str = current
         self.session_id = "test"
+        self.extras = dict(extras or {})
         self.message_obj = types.SimpleNamespace(
             session_id="test",
             message_id=message_id,
@@ -149,6 +150,24 @@ class ReplayEvent:
 
     def get_platform_name(self):
         return "aiocqhttp"
+
+    def get_extra(self, key, default=None):
+        return self.extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
+
+
+class HeartflowEvent:
+    """Replay event that can carry Heartflow extras."""
+
+    def __init__(self):
+        self.is_wake = False
+        self.is_at_or_wake_command = False
+        self.extras = {}
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
 
 
 def replay_stubs(captured, star_tools=None):
@@ -566,6 +585,57 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertTrue(created["event"].is_wake)
         self.assertTrue(created["event"].is_at_or_wake_command)
+
+    async def test_replay_inherits_heartflow_extras(self):
+        created = {}
+
+        class FakeAdapter:
+            def meta(self):
+                return types.SimpleNamespace(id="default", name="aiocqhttp")
+
+            def create_event(self, abm):
+                return HeartflowEvent()
+
+            def commit_event(self, event):
+                created["event"] = event
+
+        context = types.SimpleNamespace(
+            get_config=lambda: {"wake_prefix": ["/"]},
+            platform_manager=types.SimpleNamespace(get_insts=lambda: [FakeAdapter()]),
+        )
+        plugin = debounce.DebouncePlugin(
+            context, {"classifier_backend": "jev", "timeout_seconds": 0}
+        )
+        judge = types.SimpleNamespace(overall_score=0.9)
+        source = ReplayEvent(
+            "如果明天",
+            "/如果明天",
+            extras={
+                "heartflow_triggered": True,
+                "heartflow_judge_result": judge,
+                "heartflow_trigger_time": 123.0,
+            },
+        )
+        with patch.dict(sys.modules, replay_stubs({})):
+            self.assertTrue(await plugin._send_fake_event(source, "如果明天"))
+        event = created["event"]
+        self.assertTrue(event.extras["heartflow_triggered"])
+        self.assertIs(event.extras["heartflow_judge_result"], judge)
+        self.assertEqual(event.extras["heartflow_trigger_time"], 123.0)
+
+    def test_heartflow_extras_uses_triggered_buffered_event(self):
+        judge = types.SimpleNamespace(overall_score=0.8)
+        early = ReplayEvent(
+            "如果明天",
+            "/如果明天",
+            extras={"heartflow_triggered": True, "heartflow_judge_result": judge},
+        )
+        last = ReplayEvent("去爬山", "去爬山")
+        extras = debounce.DebouncePlugin._heartflow_extras([early, last])
+        self.assertTrue(extras["heartflow_triggered"])
+        self.assertIs(extras["heartflow_judge_result"], judge)
+        self.assertNotIn("heartflow_trigger_time", extras)
+        self.assertEqual(debounce.DebouncePlugin._heartflow_extras([last]), {})
 
     async def test_replay_keeps_message_without_wake_prefix(self):
         captured = await self.replay("hello", "hello")
