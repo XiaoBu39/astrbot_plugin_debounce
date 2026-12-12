@@ -596,6 +596,8 @@ class DebouncePlugin(Star):
             return
 
         if not message_text and not image_components(event) and not req.image_urls:
+            # 非文字消息（如戳一戳）也会产生自己的回复，不能继承旧请求遗留的丢弃标记
+            self.discard_next_response.discard(session_id)
             return
 
         # 跳过伪造消息（已经是超时后主动发送的，直接通过）

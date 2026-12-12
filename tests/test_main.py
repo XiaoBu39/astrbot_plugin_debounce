@@ -384,6 +384,19 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         await self.plugin.on_llm_response(event, resp)
         self.assertEqual(resp.completion_text, "完整回复")
 
+    async def test_non_text_message_does_not_inherit_stale_discard(self):
+        self.plugin.discard_next_response.add("test")
+        event = Event("", "poke")
+        event.message_obj.message = []
+        await self.plugin.on_llm_request(
+            event, types.SimpleNamespace(prompt="", image_urls=[])
+        )
+        self.assertFalse(event.stopped)
+        self.assertNotIn("test", self.plugin.discard_next_response)
+        resp = types.SimpleNamespace(completion_text="正常回复")
+        await self.plugin.on_llm_response(event, resp)
+        self.assertEqual(resp.completion_text, "正常回复")
+
     async def test_recall_of_pending_message_discards_next_response(self):
         self.plugin.classifier.client.evaluate = AsyncMock(
             return_value={"complete": {"noul": 0.99}}
