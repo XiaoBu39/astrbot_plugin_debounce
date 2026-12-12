@@ -351,6 +351,20 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("test", self.plugin.pending_llm_sessions)
         self.assertNotIn("100", self.plugin.skip_debounce_msg_ids)
 
+    async def test_replay_response_is_not_swallowed_by_stale_discard(self):
+        self.plugin.discard_next_response.add("test")
+        self.plugin.skip_debounce_msg_ids.add("replay")
+        event = Event("合并后的完整消息", "replay")
+        await self.plugin.on_llm_request(
+            event, types.SimpleNamespace(prompt=event.message_str, image_urls=[])
+        )
+        self.assertFalse(event.stopped)
+        self.assertNotIn("test", self.plugin.discard_next_response)
+        self.assertIn("test", self.plugin.pending_llm_sessions)
+        resp = types.SimpleNamespace(completion_text="完整回复")
+        await self.plugin.on_llm_response(event, resp)
+        self.assertEqual(resp.completion_text, "完整回复")
+
     async def test_recall_of_pending_message_discards_next_response(self):
         self.plugin.classifier.client.evaluate = AsyncMock(
             return_value={"complete": {"noul": 0.99}}

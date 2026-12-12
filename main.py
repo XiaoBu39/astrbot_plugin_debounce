@@ -582,6 +582,8 @@ class DebouncePlugin(Star):
         # 跳过伪造消息（已经是超时后主动发送的，直接通过）
         if msg_id in self.skip_debounce_msg_ids:
             self.skip_debounce_msg_ids.remove(msg_id)
+            # 重放代表用户最新的完整输入，不能继承旧请求遗留的丢弃标记
+            self.discard_next_response.discard(session_id)
             # 标记正在处理LLM请求
             self.pending_llm_sessions.add(session_id)
             logger.debug(f"[Debounce] 伪造消息直接通过: {session_id}")
