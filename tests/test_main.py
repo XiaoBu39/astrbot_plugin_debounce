@@ -51,6 +51,7 @@ def load_plugin():
                 "on_waiting_llm_request",
                 "on_llm_request",
                 "on_llm_response",
+                "on_agent_done",
                 "custom_filter",
             ]
         },
@@ -87,6 +88,13 @@ class Event:
         self.platform_id = platform_id
         self.platform_name = platform_name
         self.stopped = False
+        self.extras = {}
+
+    def get_extra(self, key, default=None):
+        return self.extras.get(key, default)
+
+    def set_extra(self, key, value):
+        self.extras[key] = value
 
     def is_private_chat(self):
         return True
@@ -396,6 +404,191 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         resp = types.SimpleNamespace(completion_text="正常回复")
         await self.plugin.on_llm_response(event, resp)
         self.assertEqual(resp.completion_text, "正常回复")
+
+    async def test_silent_agent_done_clears_own_buffer_and_pending(self):
+        event = Event("行", "1")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", event)
+        event.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ("1",))
+        self.plugin.waiting_sessions.add("test")
+        self.plugin.waiting_msg_ids["test"] = "1"
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.discard_next_response.add("test")
+
+        await self.plugin.on_agent_done(event, None, None)
+
+        self.assertEqual(buffer.messages, [])
+        self.assertNotIn("test", self.plugin.waiting_sessions)
+        self.assertNotIn("test", self.plugin.waiting_msg_ids)
+        self.assertNotIn("test", self.plugin.pending_llm_sessions)
+        self.assertNotIn("test", self.plugin.discard_next_response)
+
+    async def test_keep_silent_turn_is_not_merged_into_next_message(self):
+        self.plugin.classifier.client.evaluate = AsyncMock(
+            return_value={"complete": {"noul": 0.99}}
+        )
+        first, first_request = await self.submit("行", "1")
+        self.assertFalse(first.stopped)
+        self.assertEqual(first_request.prompt, "行")
+
+        await self.plugin.on_agent_done(first, None, None)
+
+        second, second_request = await self.submit("测个功能", "2")
+        self.assertFalse(second.stopped)
+        self.assertEqual(second_request.prompt, "测个功能")
+
+    async def test_silent_agent_done_keeps_buffer_with_newer_message(self):
+        first = Event("行", "1")
+        second = Event("测个功能", "2")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", first)
+        first.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ("1",))
+        buffer.add("测个功能", second)
+        self.plugin.pending_llm_sessions.add("test")
+
+        await self.plugin.on_agent_done(first, None, None)
+
+        self.assertEqual(buffer.messages, ["行", "测个功能"])
+        self.assertIn("test", self.plugin.pending_llm_sessions)
+
+    async def test_silent_agent_done_clears_merged_request_input(self):
+        first = Event("行", "1")
+        second = Event("测个功能", "2")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", first)
+        buffer.add("测个功能", second)
+        self.plugin._remember_request_input(second, buffer)
+        self.plugin.pending_llm_sessions.add("test")
+
+        await self.plugin.on_agent_done(second, None, None)
+
+        self.assertEqual(buffer.messages, [])
+        self.assertNotIn("test", self.plugin.pending_llm_sessions)
+        self.assertIsNone(second.get_extra(debounce.REQUEST_INPUT_EXTRA_KEY))
+
+    async def test_silent_agent_done_clears_pending_after_replay_buffer_cleared(self):
+        event = Event("行", "1")
+        self.plugin._get_buffer("test")
+        event.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ())
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.discard_next_response.add("test")
+
+        await self.plugin.on_agent_done(event, None, None)
+
+        self.assertNotIn("test", self.plugin.pending_llm_sessions)
+        self.assertNotIn("test", self.plugin.discard_next_response)
+
+    async def test_agent_done_without_snapshot_keeps_session_state(self):
+        event = Event("戳一戳", "9")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", Event("行", "1"))
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.discard_next_response.add("test")
+
+        await self.plugin.on_agent_done(event, None, None)
+
+        self.assertEqual(buffer.messages, ["行"])
+        self.assertIn("test", self.plugin.pending_llm_sessions)
+        self.assertIn("test", self.plugin.discard_next_response)
+
+    async def test_silent_agent_done_clears_state_for_newer_waiting_message(self):
+        event = Event("行", "1")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", event)
+        event.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ("1",))
+        self.plugin.waiting_msg_ids["test"] = "2"
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.discard_next_response.add("test")
+
+        await self.plugin.on_agent_done(event, None, None)
+
+        self.assertEqual(buffer.messages, [])
+        self.assertEqual(self.plugin.waiting_msg_ids["test"], "2")
+        self.assertNotIn("test", self.plugin.pending_llm_sessions)
+        self.assertNotIn("test", self.plugin.discard_next_response)
+
+    async def test_agent_done_with_response_keeps_buffer_for_newer_waiting_message(self):
+        event = Event("行", "1")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", event)
+        event.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ("1",))
+        self.plugin.waiting_msg_ids["test"] = "2"
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.discard_next_response.add("test")
+
+        await self.plugin.on_agent_done(
+            event, None, types.SimpleNamespace(completion_text="回复")
+        )
+
+        self.assertEqual(buffer.messages, ["行"])
+        self.assertEqual(self.plugin.waiting_msg_ids["test"], "2")
+        self.assertIn("test", self.plugin.pending_llm_sessions)
+        self.assertIn("test", self.plugin.discard_next_response)
+
+    async def test_old_agent_done_keeps_newer_replay_state(self):
+        event = Event("行", "1")
+        self.plugin._get_buffer("test")
+        event.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ("1",))
+        self.plugin.pending_llm_sessions.add("test")
+        self.plugin.discard_next_response.add("test")
+
+        await self.plugin.on_agent_done(event, None, None)
+
+        self.assertIn("test", self.plugin.pending_llm_sessions)
+        self.assertIn("test", self.plugin.discard_next_response)
+        self.assertIsNone(event.get_extra(debounce.REQUEST_INPUT_EXTRA_KEY))
+
+    async def test_agent_done_cleans_when_llm_response_hook_was_skipped(self):
+        event = Event("行", "1")
+        buffer = self.plugin._get_buffer("test")
+        buffer.add("行", event)
+        event.set_extra(debounce.REQUEST_INPUT_EXTRA_KEY, ("1",))
+        self.plugin.pending_llm_sessions.add("test")
+
+        await self.plugin.on_agent_done(
+            event, None, types.SimpleNamespace(completion_text="回复")
+        )
+
+        self.assertEqual(buffer.messages, [])
+        self.assertNotIn("test", self.plugin.pending_llm_sessions)
+
+    async def test_request_snapshots_are_scoped_by_event(self):
+        first = Event("消息一", "1")
+        first.message_obj.session_id = "first"
+        second = Event("消息二", "1")
+        second.message_obj.session_id = "second"
+        first_buffer = self.plugin._get_buffer("first")
+        second_buffer = self.plugin._get_buffer("second")
+        first_buffer.add("消息一", first)
+        second_buffer.add("消息二", second)
+
+        self.plugin._remember_request_input(first, first_buffer)
+        self.plugin._remember_request_input(second, second_buffer)
+
+        self.assertEqual(
+            first.get_extra(debounce.REQUEST_INPUT_EXTRA_KEY), ("1",)
+        )
+        self.assertEqual(
+            second.get_extra(debounce.REQUEST_INPUT_EXTRA_KEY), ("1",)
+        )
+
+        await self.plugin.on_agent_done(first, None, None)
+
+        self.assertEqual(first_buffer.messages, [])
+        self.assertEqual(second_buffer.messages, ["消息二"])
+        self.assertIsNone(first.get_extra(debounce.REQUEST_INPUT_EXTRA_KEY))
+        self.assertEqual(
+            second.get_extra(debounce.REQUEST_INPUT_EXTRA_KEY), ("1",)
+        )
+
+    async def test_missing_agent_done_hook_does_not_break_registration(self):
+        async def handler():
+            return None
+
+        with patch.object(debounce, "filter", types.SimpleNamespace()):
+            decorated = debounce._optional_filter_hook("on_agent_done")(handler)
+
+        self.assertIs(decorated, handler)
 
     async def test_recall_of_pending_message_discards_next_response(self):
         self.plugin.classifier.client.evaluate = AsyncMock(

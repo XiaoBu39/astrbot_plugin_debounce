@@ -24,6 +24,18 @@ HEARTFLOW_EXTRA_KEYS = (
     "heartflow_judge_result",
     "heartflow_trigger_time",
 )
+REQUEST_INPUT_EXTRA_KEY = "_debounce_request_input"
+
+
+def _optional_filter_hook(name: str, **kwargs):
+    hook = getattr(filter, name, None)
+    if callable(hook):
+        return hook(**kwargs)
+
+    def decorator(func):
+        return func
+
+    return decorator
 
 
 def _raw_notice_value(raw, key: str):
@@ -362,6 +374,9 @@ class DebouncePlugin(Star):
             self.buffers[session_id] = MessageBuffer()
         return self.buffers[session_id]
 
+    def _remember_request_input(self, event: AstrMessageEvent, buffer: MessageBuffer):
+        event.set_extra(REQUEST_INPUT_EXTRA_KEY, tuple(buffer.msg_ids))
+
     def _start_monitor(self, session_id: str, timeout_seconds: int):
         if timeout_seconds > 0 and session_id not in self.monitor_tasks:
             self.monitor_tasks[session_id] = asyncio.create_task(
@@ -606,6 +621,7 @@ class DebouncePlugin(Star):
             self.skip_debounce_msg_ids.remove(msg_id)
             # 重放代表用户最新的完整输入，不能继承旧请求遗留的丢弃标记
             self.discard_next_response.discard(session_id)
+            event.set_extra(REQUEST_INPUT_EXTRA_KEY, ())
             # 标记正在处理LLM请求
             self.pending_llm_sessions.add(session_id)
             logger.debug(f"[Debounce] 伪造消息直接通过: {session_id}")
@@ -654,6 +670,7 @@ class DebouncePlugin(Star):
                 # 旧响应到达时会检测到discard标记并被丢弃
 
                 # 标记该会话正在处理新的 LLM 请求
+                self._remember_request_input(event, buffer)
                 self.pending_llm_sessions.add(session_id)
                 return
 
@@ -689,6 +706,7 @@ class DebouncePlugin(Star):
                 self.discard_next_response.discard(session_id)
 
                 # 标记该会话正在处理新的 LLM 请求
+                self._remember_request_input(event, buffer)
                 self.pending_llm_sessions.add(session_id)
                 return  # 让这条消息正常发送
             else:
@@ -721,6 +739,7 @@ class DebouncePlugin(Star):
             # 清除丢弃标记（这是新的请求，不应该被丢弃）
             self.discard_next_response.discard(session_id)
             # 标记该会话正在处理 LLM 请求
+            self._remember_request_input(event, buffer)
             self.pending_llm_sessions.add(session_id)
             return
         else:
@@ -747,6 +766,7 @@ class DebouncePlugin(Star):
             return
 
         session_id = event.message_obj.session_id
+        event.set_extra(REQUEST_INPUT_EXTRA_KEY, None)
 
         # 检查是否需要丢弃这个回复
         if session_id in self.discard_next_response:
@@ -762,6 +782,62 @@ class DebouncePlugin(Star):
         # 清除待处理标记(无论是否丢弃,这个LLM会话都已结束)
         self.pending_llm_sessions.discard(session_id)
         self.discard_next_response.discard(session_id)
+
+    @_optional_filter_hook("on_agent_done", priority=100)
+    async def on_agent_done(self, event: AstrMessageEvent, run_context, resp):
+        """Agent 结束时清理本轮在防抖缓冲中的残留"""
+        if not self.config.get("enabled", True):
+            return
+
+        if self._should_skip_event(event):
+            return
+
+        usage_scope = self.config.get("usage_scope", "both")
+        is_private = event.is_private_chat()
+        if usage_scope == "group" and is_private:
+            return
+        if usage_scope == "private" and not is_private:
+            return
+
+        session_id = event.message_obj.session_id
+        msg_id = getattr(event.message_obj, "message_id", None)
+        if not msg_id:
+            return
+        msg_id = str(msg_id)
+
+        request_input = event.get_extra(REQUEST_INPUT_EXTRA_KEY)
+        event.set_extra(REQUEST_INPUT_EXTRA_KEY, None)
+        if request_input is None:
+            # 本轮没有经过防抖记录，会话状态可能属于同会话的其他请求
+            return
+
+        newer_waiting = self.waiting_msg_ids.get(session_id)
+        newer_waiting = str(newer_waiting) if newer_waiting else None
+        has_newer_waiting = bool(newer_waiting and newer_waiting != msg_id)
+        if has_newer_waiting and resp is not None:
+            # 本轮已有响应，缓冲和丢弃标记留给正在等锁的新消息
+            return
+
+        buffer = self.buffers.get(session_id)
+        if buffer is None or tuple(buffer.msg_ids) != request_input:
+            # 运行期间有新消息混入 buffer，交给新的请求继续处理
+            return
+
+        if resp is None and not buffer.msg_ids:
+            # 超时重放：缓冲已随重放清空，只回收本轮挂起标记
+            self.pending_llm_sessions.discard(session_id)
+            self.discard_next_response.discard(session_id)
+            logger.debug(f"[Debounce] Agent无最终响应，清理遗留状态: {session_id}")
+            return
+
+        buffer.clear()
+        self.pending_llm_sessions.discard(session_id)
+        self.discard_next_response.discard(session_id)
+        if newer_waiting == msg_id:
+            self.waiting_msg_ids.pop(session_id, None)
+        if not has_newer_waiting:
+            self.waiting_sessions.discard(session_id)
+        logger.debug(f"[Debounce] Agent结束，清理本轮缓冲: {session_id}")
 
     async def _timeout_checker(self):
         """后台任务：定期清理过期的缓冲区"""
