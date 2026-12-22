@@ -475,15 +475,51 @@ class DebouncePlugin(Star):
 
     SKIP_PLATFORM_NAMES = frozenset({"webchat"})
 
+    def _is_scheduled_event(self, event: AstrMessageEvent) -> bool:
+        """识别 AstrBot 4.29 的 CronMessageEvent 和 4.30+ 的 AgentWakeupEvent。"""
+        # AstrBot 4.30+: future_task / cron / background_task / plugin 主动唤醒
+        if getattr(event, "event_kind", "") == "agent_wakeup":
+            return True
+
+        # AstrBot 4.29: CronMessageEvent 的 platform_meta.name 固定为 "cron"
+        try:
+            if str(event.get_platform_name() or "").lower() == "cron":
+                return True
+        except Exception:
+            pass
+
+        # AstrBot 4.29: CronMessageEvent 的 platform_meta.description 为 "CronJob"
+        try:
+            meta = getattr(event, "platform_meta", None)
+            if str(getattr(meta, "description", "") or "") == "CronJob":
+                return True
+        except Exception:
+            pass
+
+        # AstrBot 4.29: CronJobManager 会注入 cron_job / cron_payload extras
+        try:
+            get_extra = getattr(event, "get_extra", None)
+            if callable(get_extra):
+                if (
+                    get_extra("cron_job") is not None
+                    or get_extra("cron_payload") is not None
+                ):
+                    return True
+        except Exception:
+            pass
+
+        return False
+
     def _should_skip_event(self, event: AstrMessageEvent) -> bool:
         try:
             platform_id = event.get_platform_id()
             platform_name = event.get_platform_name()
         except Exception:
-            return False
+            platform_id = platform_name = ""
         return (
             str(platform_id or "").lower() in self.SKIP_PLATFORM_NAMES
             or str(platform_name or "").lower() in self.SKIP_PLATFORM_NAMES
+            or self._is_scheduled_event(event)
         )
 
     @filter.on_waiting_llm_request(priority=100)

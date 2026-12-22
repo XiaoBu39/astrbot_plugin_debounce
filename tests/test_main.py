@@ -704,6 +704,34 @@ class JevDebounceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.plugin.waiting_msg_ids)
         self.assertFalse(self.plugin.pending_llm_sessions)
 
+    async def test_scheduled_events_skip_debounce(self):
+        cases = [
+            ("4.30 agent_wakeup", {"event_kind": "agent_wakeup", "source": "cron"}),
+            ("4.29 cron platform", {"platform_name": "cron"}),
+            ("4.29 cron description", {"platform_meta": types.SimpleNamespace(description="CronJob")}),
+            ("4.29 cron extras", {"extras": {"cron_job": {"id": "job-1"}}}),
+        ]
+        for label, attrs in cases:
+            with self.subTest(label):
+                event = Event(
+                    "<system_reminder>\n# CRON JOB CONTEXT\n提醒主人",
+                    message_id=f"cron-{label}",
+                )
+                for key, value in attrs.items():
+                    setattr(event, key, value)
+                request = types.SimpleNamespace(prompt=event.message_str, image_urls=[])
+                await self.plugin.on_waiting_llm_request(event)
+                await self.plugin.on_llm_request(event, request)
+                response = types.SimpleNamespace(completion_text="Task complete")
+                await self.plugin.on_llm_response(event, response)
+
+                self.assertFalse(event.stopped)
+                self.assertEqual(request.prompt, event.message_str)
+                self.assertEqual(response.completion_text, "Task complete")
+                self.assertFalse(self.plugin.buffers)
+                self.assertFalse(self.plugin.waiting_msg_ids)
+                self.assertFalse(self.plugin.pending_llm_sessions)
+
     async def test_disabled_plugin_does_not_call_jev(self):
         self.plugin.config["enabled"] = False
         self.plugin.classifier.predict = AsyncMock()
